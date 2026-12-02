@@ -92,7 +92,7 @@ async function router(t, /** @type {{ games?: object, env?: object, account?: an
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gamerouter-test-'));
   const descriptors = {};
   for (const [id, d] of Object.entries(games || { stubgame: { default: true } })) {
-    descriptors[id] = { version: 'v-test', bin: process.execPath, args: [STUB], serverDir: dir, ...d };
+    descriptors[id] = { ...(d.versions ? {} : { version: 'v-test' }), bin: process.execPath, args: [STUB], serverDir: dir, ...d };
   }
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: dir,
@@ -153,7 +153,10 @@ async function router(t, /** @type {{ games?: object, env?: object, account?: an
     /** @param {Record<string, any>} [fields] @param {{ key?: string }} [opts] */
     async host(fields = {}, { key = ACCESS_KEY } = {}) {
       const challenge = (await call(base + '/challenge', { method: 'POST' })).body;
-      const version = (await call(base + '/version' + (fields.game ? '?game=' + fields.game : ''))).body;
+      const q = new URLSearchParams();
+      if (fields.game) q.set('game', fields.game);
+      if (fields.version) q.set('version', fields.version);
+      const version = (await call(base + '/version' + (q.toString() ? '?' + q : ''))).body;
       let solution = 0;
       while (!md5(key + version + challenge + solution).startsWith('000')) solution++;
       return call(base + '/games', { method: 'POST', form: { pow: String(solution), host: 'Tester', name: 'Test Lobby', ...fields } });
@@ -196,7 +199,7 @@ async function until(fn, ms = 3000, describe) {
 function routerExit(t, /** @type {{ games?: object, env?: object }} */ { games, env = {} } = {}) {
   const descriptors = {};
   for (const [id, d] of Object.entries(games || { stubgame: { default: true } })) {
-    descriptors[id] = { version: 'v-test', bin: process.execPath, args: [STUB], serverDir: os.tmpdir(), ...d };
+    descriptors[id] = { ...(d.versions ? {} : { version: 'v-test' }), bin: process.execPath, args: [STUB], serverDir: os.tmpdir(), ...d };
   }
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: os.tmpdir(),

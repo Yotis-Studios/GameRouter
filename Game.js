@@ -433,6 +433,7 @@ class Game extends EventEmitter {
   adminInfo() {
     const now = Date.now();
     return Object.assign(this.getInfo(), {
+      version: this.descriptor.version,
       ip: this.ip,
       pid: this.process.pid,
       release: this.release,

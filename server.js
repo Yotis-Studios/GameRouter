@@ -43,7 +43,7 @@ const discordHook = process.env.DISCORD_WEBHOOK;
 
 const { generateChallenge, testSolution } = require('./challenge.js');
 const { generateCode, normalise: normaliseCode } = require('./code.js');
-const { loadGames, resolveGame, accessKeyFor } = require('./games.js');
+const { loadGames, resolveGame, resolveVersion, accessKeyFor } = require('./games.js');
 const { createPlayerTokens } = require('./playerTokens.js');
 const { BanCache } = require('./bans.js');
 const Game = require('./Game');
@@ -74,14 +74,28 @@ const catalogue = loadGames({ version, game: config.game });
 // 404 for a request that names a game this router does not serve. Answering as the default
 // instead would list one game's lobbies to another game's client, which is the one thing the
 // descriptors exist to prevent.
-function gameFor(req, res) {
-  const named = req.query.game !== undefined ? req.query.game : (req.body ? req.body.game : undefined);
+//
+// The descriptor returned is the VERSION's (games.js, SEVERAL VERSIONS OF ONE GAME): `version=`
+// in the query or body picks it, none means the game's legacy version. A version this router
+// does not serve is 404 too -- its client must never see a lobby it cannot join -- except for
+// GET /version (`lenient`), which answers the legacy version's string so the client's own gate
+// reports the mismatch the way it always has.
+function gameFor(req, res, lenient = false) {
+  const pick = (k) => (req.query[k] !== undefined ? req.query[k] : (req.body ? req.body[k] : undefined));
+  const named = pick('game');
   const game = resolveGame(catalogue, named);
   if (!game) {
     res.status(404).send('No such game.');
     console.error(`${req.ip} asked for game "${named}", which this router does not serve`);
+    return null;
   }
-  return game;
+  const asked = pick('version');
+  const version = resolveVersion(game, asked);
+  if (version) return version;
+  if (lenient) return game;
+  res.status(404).send('This version of the game is not served here.');
+  console.error(`${req.ip} asked for ${game.id} version "${asked}", which this router does not serve`);
+  return null;
 }
 
 const sqlite3 = require('sqlite3');
@@ -305,7 +319,7 @@ function connectInfo(game) {
 // The version is PER GAME now: `?game=<id>` asks for that game's, nothing asks for the
 // default's, which is what every client before descriptors asked for.
 app.get('/version', (req, res) => {
-  const game = gameFor(req, res);
+  const game = gameFor(req, res, true);
   if (!game) return;
   res.status(200).send(game.version);
 });
@@ -318,7 +332,8 @@ app.get('/games', (req, res) => {
   // that names no game sees the default game's, as it always did.
   const gameList = Object.keys(games)
     // .filter(port => games[port].canJoin())
-    .filter(port => games[port].game === game.id)
+    // The descriptor, not the id: each version of a game is its own descriptor.
+    .filter(port => games[port].descriptor === game)
     .map(port => {
       return games[port].getInfo();
     }).sort((a, b) => {
@@ -353,7 +368,7 @@ app.get('/games/:code', (req, res) => {
   //
   // Another game's code is absent too, not forbidden: a code is a shortcut into THIS game's
   // list, and a lobby that list would never show is one this client cannot have been told.
-  if (!game || game.port === '?' || game.game !== which.id) {
+  if (!game || game.port === '?' || game.descriptor !== which) {
     res.status(404).send('No game with that code.');
     return;
   }
@@ -506,7 +521,7 @@ app.post('/quickplay', express.json({ limit: '1kb' }), async (req, res) => {
   }
 
   const candidates = allGames
-    .filter((g) => g.game === which.id && g.quickPlaySeats() > 0)
+    .filter((g) => g.descriptor === which && g.quickPlaySeats() > 0)
     .sort((a, b) => (b.humanCount() - a.humanCount()) || (a.timestamp - b.timestamp));
   let match = candidates[0];
   if (!match) {
@@ -604,10 +619,10 @@ app.listen(port, () => {
   // Every game served, one line each, with where the server is spawned from: a lobby that
   // never reports a port is nearly always a wrong serverDir, and this is where to check it.
   console.log(`Games from ${catalogue.source}:`);
-  for (const id of Object.keys(catalogue.games)) {
-    const g = catalogue.games[id];
+  for (const id of Object.keys(catalogue.games)) for (const g of Object.values(catalogue.games[id].versions)) {
+    const legacy = Object.keys(catalogue.games[id].versions).length > 1 && g === catalogue.games[id] ? ' (legacy)' : '';
     const extra = Object.keys(g.env).map((k) => `${k}=${g.env[k]}`).join(' ');
-    console.log(`  ${id} ${g.version}${g.default ? ' (default)' : ''}${g.quickplay ? ' (Quick Play)' : ''}${g.accessKeyEnv !== 'ACCESS_KEY' ? ' (key from ' + g.accessKeyEnv + ')' : ''}: ${g.bin} ${g.args.join(' ')} in ${g.serverDir}${extra ? '  ' + extra : ''}`);
+    console.log(`  ${id} ${g.version}${legacy}${g.default ? ' (default)' : ''}${g.quickplay ? ' (Quick Play)' : ''}${g.accessKeyEnv !== 'ACCESS_KEY' ? ' (key from ' + g.accessKeyEnv + ')' : ''}: ${g.bin} ${g.args.join(' ')} in ${g.serverDir}${extra ? '  ' + extra : ''}`);
   }
   console.log(`Yotis Online: ${playerTokens ? 'player tokens from ' + config.accountApi : 'no player tokens (Quick Play off)'}; ${bans.enabled ? 'bans refreshed every ' + config.banRefreshMs + ' ms' : 'no ban list'}`);
 });

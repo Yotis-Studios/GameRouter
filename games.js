@@ -31,6 +31,12 @@
 //   quickplay  offer POST /quickplay for this game: true, or {"seats": n} for the seats a new
 //              Quick Play match has until its server reports numPlayers (default 4). Needs
 //              ACCOUNT_API_URL (player tokens). Off by default.
+//   versions   instead of `version`: several protocol versions of one game served side by side,
+//              {"v1.15.0": {...}, "v1.16.0": {...}}. Each entry may set serverDir, bin, args and env
+//              (env is merged over the game's own); everything else is the game's. See SEVERAL
+//              VERSIONS OF ONE GAME below.
+//   legacyVersion  with `versions`: the version a request that names none gets. Default: the
+//              first listed.
 //   accessKeyEnv  the NAME of the environment variable holding this game's proof-of-work key
 //              ("ACCESS_KEY_GANBATTE"), for a game whose clients ship a different key from
 //              ACCESS_KEY. Default: ACCESS_KEY. The name, never the key: games.json is config and
@@ -51,6 +57,19 @@
 //                config.json's "game" (default "raifuwars"). This is exactly what the router
 //                did before descriptors existed, so a deployment with no games.json serves
 //                RaifuWars unchanged.
+//
+// SEVERAL VERSIONS OF ONE GAME. A protocol bump used to mean one of: a hard cutover (every
+// older client stops working the moment the router restarts), a second router, or a second
+// game id. With `versions`, one game id serves each listed version from its own server -- a
+// hemlockc build is self-contained in its release, so two versions share nothing at run time --
+// and a client names its version with `version=<v>` beside `game=<id>`. Listing, join codes,
+// hosting (the proof of work's constant is per version, as it always was) and Quick Play then
+// see only that version's matches. Bans, match results and the admin view stay under the one
+// game id. A request naming no version gets `legacyVersion`, which is how a client built before
+// it sent its version keeps working. A request naming a version this router does not serve
+// gets the legacy version's string from GET /version (a mismatch, which the client reports as
+// "update the game") and 404 from everything else, so it is never shown a lobby it cannot join.
+// A plain `version` descriptor is the one-entry case: it behaves exactly as before.
 //
 // THE CLIENT SIDE. A request names its game with `game=<id>`: a query parameter on GET
 // /version, GET /games and GET /games/:code, a body field on POST /games. A request that names
@@ -75,10 +94,46 @@ const DEFAULT_SERVER_DIR = process.env.GAME_SERVER_DIR
   || path.resolve(__dirname, '../RaifuWarsServer');
 const DEFAULT_BIN = process.env.HEMLOCK_BIN || 'hemlock';
 const DEFAULT_ARGS = ['server.hml'];
+const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+// One game's descriptors, one per version served. `raw` is the games.json entry. Every returned
+// descriptor has the game's id; the game's own fields are shared and a version entry may set
+// serverDir, bin, args and env (merged over the game's). Returns {versions, legacy}.
+function expandVersions(id, raw) {
+  if (!raw || typeof raw !== 'object') throw new Error(`game "${id}": descriptor must be an object`);
+  if (raw.versions === undefined) {
+    const d = normalise(id, raw);
+    return { versions: { [d.version]: d }, legacy: d.version };
+  }
+  if (raw.version !== undefined) throw new Error(`game "${id}": give version or versions, not both`);
+  if (!raw.versions || typeof raw.versions !== 'object' || Array.isArray(raw.versions)) {
+    throw new Error(`game "${id}": versions must be an object keyed by version`);
+  }
+  const listed = Object.keys(raw.versions);
+  if (listed.length === 0) throw new Error(`game "${id}": versions is empty`);
+  const versions = {};
+  for (const v of listed) {
+    const own = raw.versions[v] || {};
+    if (typeof own !== 'object' || Array.isArray(own)) throw new Error(`game "${id}" ${v}: must be an object`);
+    for (const k of Object.keys(own)) {
+      if (!['serverDir', 'bin', 'args', 'env'].includes(k)) throw new Error(`game "${id}" ${v}: "${k}" is the game's, not a version's`);
+    }
+    const merged = { ...raw, ...own, version: v, env: { ...(raw.env || {}), ...(own.env || {}) } };
+    delete merged.versions;
+    delete merged.legacyVersion;
+    versions[v] = normalise(id, merged);
+  }
+  const legacy = raw.legacyVersion === undefined ? listed[0] : raw.legacyVersion;
+  if (!Object.prototype.hasOwnProperty.call(versions, legacy)) {
+    throw new Error(`game "${id}": legacyVersion "${legacy}" is not one of its versions`);
+  }
+  return { versions, legacy };
+}
 
 function normalise(id, raw) {
   if (!raw || typeof raw !== 'object') throw new Error(`game "${id}": descriptor must be an object`);
-  if (typeof raw.version !== 'string' || !raw.version) throw new Error(`game "${id}": version is required`);
+  if (typeof raw.version !== 'string' || !raw.version) throw new Error(`game "${id}": version (or versions) is required`);
+  if (!VERSION_RE.test(raw.version)) throw new Error(`game "${id}": version "${raw.version}": letters, digits, . _ - only`);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new Error(`game id "${id}": letters, digits, . _ - only`);
   const env = raw.env || {};
   for (const k of Object.keys(env)) {
@@ -161,22 +216,39 @@ function loadGames(legacy) {
 
   const ids = Object.keys(raw);
   if (ids.length === 0) throw new Error('no games are configured');
+  // games[id] is the game's LEGACY version's descriptor, so everything that only knows about
+  // one version per game (the default, the startup listing) keeps working; games[id].versions
+  // holds every version's, the legacy one included.
   const games = {};
-  for (const id of ids) games[id] = normalise(id, raw[id]);
+  for (const id of ids) {
+    const { versions, legacy } = expandVersions(id, raw[id]);
+    for (const v of Object.keys(versions)) versions[v].versions = versions;
+    games[id] = versions[legacy];
+  }
 
   const defaults = ids.filter((id) => games[id].default);
   if (defaults.length > 1) throw new Error(`more than one default game: ${defaults.join(', ')}`);
   const defaultId = defaults[0] || ids[0];
-  games[defaultId].default = true;
+  for (const d of Object.values(games[defaultId].versions)) d.default = true;
   return { games, defaultId, source };
 }
 
 // The game a request means. `named` is the raw value from the query or body, possibly
-// undefined. Returns the descriptor, or null when the name is not one this router serves.
+// undefined. Returns the descriptor of the game's legacy version, or null when the name is not
+// one this router serves.
 function resolveGame(catalogue, named) {
   if (named === undefined || named === null || named === '') return catalogue.games[catalogue.defaultId];
   if (typeof named !== 'string') return null;
-  return catalogue.games[named] || null;
+  return Object.prototype.hasOwnProperty.call(catalogue.games, named) ? catalogue.games[named] : null;
 }
 
-module.exports = { loadGames, resolveGame, accessKeyFor, withoutKeys };
+// Which of a game's versions a request means. `game` is resolveGame's answer, `version` the raw
+// value from the query or body. No version is the legacy one; a version the game does not serve
+// is null.
+function resolveVersion(game, version) {
+  if (version === undefined || version === null || version === '') return game;
+  if (typeof version !== 'string') return null;
+  return Object.prototype.hasOwnProperty.call(game.versions, version) ? game.versions[version] : null;
+}
+
+module.exports = { loadGames, resolveGame, resolveVersion, accessKeyFor, withoutKeys };

@@ -327,3 +327,79 @@ test('A game with no proof-of-work key keeps the router from starting', async (t
   assert.notEqual(bad.code, 0);
   assert.match(bad.log, /accessKeyEnv must be an environment variable name/);
 });
+
+test('One game, several versions: each version its own server, lobbies, codes and proof of work', async (t) => {
+  const r = await router(t, {
+    games: {
+      rw: {
+        default: true,
+        legacyVersion: 'v1',
+        versions: { v2: { env: { ROUTER_TEST_BUILD: 'two' } }, v1: { env: { ROUTER_TEST_BUILD: 'one' } } }
+      },
+      other: {}
+    }
+  });
+  assert.ok(r.log.some((l) => l.includes('rw v1 (legacy) (default)')), r.log.join('\n'));
+  assert.ok(r.log.some((l) => l.includes('rw v2 (default)')));
+  // The version gate: no version is the legacy one; an unserved version is told the legacy one,
+  // which its client reads as a mismatch.
+  assert.equal((await r.call('/version')).body, 'v1');
+  assert.equal((await r.call('/version?game=rw&version=v2')).body, 'v2');
+  assert.equal((await r.call('/version?game=rw&version=v1')).body, 'v1');
+  assert.equal((await r.call('/version?game=rw&version=v9')).body, 'v1');
+  assert.equal((await r.call('/version?game=other&version=v-test')).body, 'v-test');
+  assert.equal((await r.call('/version?game=other&version=v1')).body, 'v-test');
+
+  // A client that sends no version hosts on the legacy version, as every client before this did.
+  const oldHost = await r.host();
+  assert.equal(oldHost.status, 200);
+  // A v2 client solves against v2, and a v1 solution does not host v2.
+  const v2Host = await r.host({ game: 'rw', version: 'v2' });
+  assert.equal(v2Host.status, 200);
+  const challenge = (await r.call('/challenge', { method: 'POST' })).body;
+  const md5 = require('md5');
+  let s = 0;
+  while (!md5(ACCESS_KEY + 'v1' + challenge + s).startsWith('000')) s++;
+  const wrong = await r.call('/games', { method: 'POST', form: { pow: String(s), host: 'T', name: 'N', game: 'rw', version: 'v2' } });
+  assert.equal(wrong.status, 401, 'a v1 proof of work does not host v2');
+
+  // Each version's server is its own.
+  const g1 = await drive(t, Number(oldHost.body));
+  const g2 = await drive(t, Number(v2Host.body));
+  assert.equal(g1.env.ROUTER_TEST_BUILD, 'one');
+  assert.equal(g2.env.ROUTER_TEST_BUILD, 'two');
+  assert.equal(g1.env.ROUTER_GAME, 'rw');
+  assert.equal(g2.env.ROUTER_GAME, 'rw');
+
+  // Each version lists only its own lobbies; no version lists the legacy one's.
+  const l0 = (await r.call('/games')).body;
+  const l1 = (await r.call('/games?game=rw&version=v1')).body;
+  const l2 = (await r.call('/games?game=rw&version=v2')).body;
+  assert.deepEqual(l0.map((x) => x.port), [Number(oldHost.body)]);
+  assert.deepEqual(l1.map((x) => x.port), [Number(oldHost.body)]);
+  assert.deepEqual(l2.map((x) => x.port), [Number(v2Host.body)]);
+  assert.deepEqual((await r.call('/games?game=other')).body, []);
+
+  // A join code resolves only within its version.
+  assert.equal((await r.call('/games/' + l2[0].code + '?game=rw&version=v2')).status, 200);
+  assert.equal((await r.call('/games/' + l2[0].code + '?game=rw&version=v1')).status, 404);
+  assert.equal((await r.call('/games/' + l2[0].code)).status, 404);
+  assert.equal((await r.call('/games/' + l1[0].code)).status, 200);
+
+  // An unserved version sees nothing and hosts nothing.
+  assert.equal((await r.call('/games?game=rw&version=v9')).status, 404);
+  assert.equal((await r.call('/games/' + l1[0].code + '?game=rw&version=v9')).status, 404);
+  assert.equal((await r.host({ game: 'rw', version: 'v9' })).status, 404);
+});
+
+test('A version names only its own server settings, and a bad versions entry stops the router', async (t) => {
+  const both = await routerExit(t, { games: { rw: { version: 'v1', versions: { v2: {} } } } });
+  assert.notEqual(both.code, 0);
+  assert.match(both.log, /give version or versions, not both/);
+  const own = await routerExit(t, { games: { rw: { versions: { v2: { quickplay: true } } } } });
+  assert.notEqual(own.code, 0);
+  assert.match(own.log, /"quickplay" is the game's, not a version's/);
+  const legacy = await routerExit(t, { games: { rw: { versions: { v2: {} }, legacyVersion: 'v1' } } });
+  assert.notEqual(legacy.code, 0);
+  assert.match(legacy.log, /legacyVersion "v1" is not one of its versions/);
+});
